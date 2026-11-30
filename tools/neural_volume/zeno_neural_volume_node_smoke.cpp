@@ -36,12 +36,12 @@ static void executeGraph(const std::shared_ptr<zeno::Graph>& graph,
 
 int main(int argc, char** argv) {
     if (argc != 4 && argc != 5) {
-        std::cerr << "usage: zeno-neural-volume-node-smoke input.vdb output.znvds output.nvdb [--allow-no-tiles]\\n";
+        std::cerr << "usage: zeno-neural-volume-node-smoke input.vdb output.znvds output.nvdb [--allow-no-tiles]\n";
         return 2;
     }
     const bool allowNoTiles = argc == 5 && std::string(argv[4]) == "--allow-no-tiles";
     if (argc == 5 && !allowNoTiles) {
-        std::cerr << "unknown option: " << argv[4] << '\\n';
+        std::cerr << "unknown option: " << argv[4] << '\n';
         return 2;
     }
 
