@@ -27,7 +27,12 @@ The current branch `zeno-master-clean-copy` already contains a substantial Zeno 
 - a C++ ZNVM parser and optional CUDA tiny-cuda-nn decoder;
 - per-leaf device decode and a NanoVDB device-grid builder;
 - CPU NanoVDB conversion and OpenVDB -> ZNVDS -> NanoVDB round-trip tests;
-- headless Zeno graph-node test sources and Colab notebooks.
+- headless Zeno graph-node test sources and Colab notebooks;
+- a strict ZNVM v1 temporal warm-start reader and compatibility tests;
+- per-domain classifier weight reuse across frames, plus conditional regressor reuse when value normalization matches;
+- finite-difference scalar-gradient supervision over adjacent active voxels;
+- boundary/high-gradient importance sampling with inverse-probability correction;
+- a Colab sequence workflow that chains frame checkpoints in lexical frame order.
 
 The existing checkpoint is `.znvm`, not `.avdb`. The current design should not rename or replace it until a new format has a tested reader, writer, migration strategy, and compatibility fixtures.
 
@@ -48,8 +53,9 @@ The current Zeno prototype is a valid hybrid starting point, but it is not the c
 - active internal tiles remain explicit;
 - it does not yet learn the level-1 ternary child/tile/inactive classifier or level-1 tile-value regressor;
 - it stores exact boundary samples rather than implementing the paper's overlapping expert blending;
-- sequential temporal warm-start is not implemented;
-- the trainer currently uses BCE for occupancy and MSE for scalar regression; gradient loss and importance sampling are not implemented.
+- sequential temporal warm-start is now implemented at the trainer/checkpoint level, but temporal flicker and per-frame speed still require measurement on a real animated sequence;
+- finite-difference gradient loss and importance sampling are implemented as explicit trainer options, but their quality/compression trade-off has not yet been measured on production volumes;
+- the neural level-1 ternary classifier/tile regressor, paper-style halo expert blending and learned multi-level hierarchy remain unimplemented.
 
 These gaps are explicit work items, not claims that the current prototype already matches the paper.
 
@@ -94,11 +100,9 @@ The reader must reject unsupported versions, non-finite parameters, duplicate/ou
 
 ### Gate A — recoverable baseline
 
-Before new model work:
-- retain `master` unchanged;
-- keep all AetherVDB work on `zeno-master-clean-copy`;
-- record the exact commit and submodule revisions;
-- inspect and repair the current failing `zeno-node-runtime` CI job before extending the integration surface.
+- `master` remains the default branch; AetherVDB changes stay on `zeno-master-clean-copy`.
+- The previous node-runtime compile failure was traced to an ambiguous integer literal passed to `objectFromLiterial`; the smoke test now passes an explicit `zeno::NumericValue{0}`.
+- The fix is committed; the post-fix CI run must finish before the actual graph-node execution gate is considered passed.
 
 ### Gate B — repeatable real-grid baseline
 
@@ -121,7 +125,7 @@ On a real exported FloatGrid, compare:
 
 Measure total bytes including topology, model parameters, corrections, metadata and runtime working memory. Report MAE/RMSE, maximum absolute error, occupancy precision/recall/IoU, correction counts, encoding/decoding time, random-query latency and VRAM.
 
-Only add gradient-aware loss or importance sampling behind explicit configuration flags. Compare them against the current BCE/MSE baseline; do not assume they improve volume fidelity.
+Gradient-aware loss and importance sampling are now explicit flags (`--gradient-weight`, `--importance-strength`). Compare both against the BCE/MSE + uniform-sampling baseline on the same real grid; do not assume they improve fidelity or compression. Record pointwise RMSE/MAE, gradient error, occupancy metrics, correction counts, bytes and time.
 
 ### Gate D — closer NeuralVDB hierarchy
 
@@ -129,11 +133,15 @@ Implement and test the missing level-1 ternary classifier and tile-value regress
 
 ### Gate E — animated sequences
 
-Add a sequence manifest with stable domain identities. Warm-start only when grid transform, domain bounds, topology compatibility and model architecture match. New/changed domains must be initialized independently. Test temporal flicker and per-frame encode time against independent per-frame training.
+- Implemented: strict ZNVM v1 warm-start parsing, stable domain-key matching, classifier weight reuse and regressor reuse only when its normalization center/scale match.
+- Warm-start compatibility is checked against domain size, grid class, voxel size, backend revision, parameter precision and architecture. The affine index-to-world transform may animate because the network input is index-space; the newly written checkpoint retains the current frame transform.
+- Implemented: Colab notebook sequence loop, ordered by filename, chaining each full frame checkpoint to the next.
+- Still required: run a real animated volume sequence; measure flicker, per-frame encode time, reuse rates and quality against independent per-frame training. Changed/new domains train independently.
 
 ### Gate F — production runtime and AVDB
 
-Only after the above:
+Still open:
+- implement the learned level-1 ternary classifier and tile-value regressor before claiming NeuralVDB hierarchy parity;
 - stream selected domains to the CUDA decoder;
 - bound model/cache residency and prefetch by measured VRAM;
 - add Zeno graph nodes for encode/load/inspect;
@@ -142,7 +150,7 @@ Only after the above:
 
 ## 7. Acceptance rules
 
-A gate is complete only when its tests and artifacts are available. A successful CPU test does not prove CUDA inference. CUDA compilation does not prove GPU execution. A synthetic fixture does not prove production-scene fidelity. Compression ratios are measurements, never hard-coded promises.
+A gate is complete only when its tests and artifacts are available. A successful CPU test does not prove CUDA inference. CUDA compilation does not prove GPU execution. A synthetic fixture does not prove production-scene fidelity. Compression ratios and temporal gains are measurements, never hard-coded promises. The current branch remains an advanced prototype, not a production codec or a complete NeuralVDB reproduction.
 
 ## References
 
