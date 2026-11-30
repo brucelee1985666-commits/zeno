@@ -26,8 +26,25 @@ This folder contains the first offline neural-compression experiment for Zeno.
 5. Train a prototype checkpoint:
    
    ```bash
-   python tools/neural_volume/train_znvds.py input.znvds output.znvm
+   python tools/neural_volume/train_znvds.py input.znvds output.znvm \
+     --gradient-weight 0.1 --importance-strength 4.0
    ```
+
+6. For an animated sequence, process frames in temporal order. The next frame
+   receives the previous full checkpoint as a warm-start source:
+
+   ```bash
+   python tools/neural_volume/train_znvds.py frame_0001.znvds frame_0001.znvm
+   python tools/neural_volume/train_znvds.py frame_0002.znvds frame_0002.znvm \
+     --warm-start frame_0001.znvm
+   ```
+
+   Warm-start is rejected if domain size, grid class, voxel size, affine
+   transform, backend revision, precision or network architecture changes.
+   Matching domain classifiers reuse previous weights. A domain regressor is
+   reused only when its value normalization center and scale also match;
+   otherwise it is initialized and trained independently. New domains always
+   train from their deterministic seed.
 
 Validate the output container with:
 
@@ -163,9 +180,30 @@ Useful controls:
 - `--value-tolerance 0.001`: maximum accepted absolute value prediction error before storing an exact correction.
 - `--max-domains 1`: quick, bounded first-domain experiment.
 
+## Temporal learning, gradient loss and importance sampling
+
+The trainer now has three explicit controls:
+
+- `--warm-start previous.znvm`: loads a strictly validated previous-frame
+  checkpoint and reuses compatible domain weights. It does not assume that
+  changed topology or transforms are compatible.
+- `--gradient-weight 0.1`: adds a finite-difference loss on pairs of adjacent
+  active voxels within a domain. The target is the difference between their
+  normalized scalar values, so the model learns local variation as well as
+  pointwise values. Use `0` to disable it.
+- `--importance-strength 4.0`: samples occupancy boundaries and high-gradient
+  scalar samples more frequently. Inverse-probability weights correct the
+  sampling distribution so the expected pointwise objective remains uniform.
+  Use `0` for uniform sampling.
+
+The sequence notebook uploads lexicographically ordered `.znvds` frames,
+trains the first frame independently, then warm-starts each subsequent frame
+from the preceding `.znvm`. It packages all frame checkpoints into one ZIP.
+These additions are part of the trainer, not the real-time render path.
+
 ## Important limitations
 
-- This is an experimental hybrid encoder/decoder, not a production NeuralVDB replacement.
+- This remains an experimental hybrid encoder/decoder, not a production NeuralVDB replacement or a claim of full paper parity.
 - `.znvm` is a portable little-endian binary container with tiny-cuda-nn model parameters and correction records. A C++ reader and optional CUDA leaf decoder are present; the CUDA bridge is not yet integrated as a ZenoCompute/render node.
 - Exact occupancy reconstruction depends on matching tiny-cuda-nn inference behavior and numeric precision between encoding and decoding.
 - Values not covered by corrections are lossy within the requested tolerance. Active values on the six domain-boundary voxel planes are stored exactly to avoid seams between adjacent local fields.
@@ -173,7 +211,7 @@ Useful controls:
 - The VDB hierarchy is retained explicitly: active internal tiles remain native NanoVDB tiles, and leaf blocks are represented by local neural domains. The parent-level topology is not learned by a separate neural classifier; this is a deliberate first hybrid design, not full NeuralVDB parity.
 - The optional runtime can decode one leaf on demand and can build a device-resident NanoVDB FloatGrid. Building the full FloatGrid materializes decoded scalar values and therefore gives up much of the checkpoint's neural-memory savings; it is a compatibility/fallback path, not the compressed streaming path.
 - The decoder keeps up to two domain model pairs resident in an LRU cache. It is not thread-safe per instance.
-- Training requires an NVIDIA GPU, CUDA-enabled PyTorch and tiny-cuda-nn. The Python extension does not run on CPU.
+- Training requires an NVIDIA GPU, CUDA-enabled PyTorch and tiny-cuda-nn. The Python extension does not run on CPU. The new temporal, gradient and sampling code is compile-checked in CI but must be exercised on a real sequence in a Colab GPU session.
 - CI validates the binary reader/parser, NanoVDB API and native tile topology, and performs a compile-only CUDA bridge check. No actual GPU training/inference, full Zeno build, renderer integration, or performance benchmark has been completed.
 
 ## Reproducibility and license
