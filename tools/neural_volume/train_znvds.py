@@ -19,6 +19,8 @@ import torch
 import torch.nn.functional as F
 import tinycudann as tcnn
 
+from temporal_warmstart import WarmStartError, load_warm_start, validate_compatibility
+
 MAGIC = b"ZNVDS001"
 DOMAIN_DEFAULT = 128
 
@@ -152,7 +154,8 @@ def make_model(seed: int, output_dims: int = 1):
     }
 
 
-def train_model(model, inputs, targets, steps, batch_size, learning_rate, kind, seed):
+def train_model(model, inputs, targets, steps, batch_size, learning_rate, kind, seed,
+                sample_weights=None, gradient_pairs=None, gradient_weight=0.0):
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
     # Use a domain-local CUDA generator so minibatch sampling is reproducible
     # and does not depend on how many random draws previous domains consumed.
@@ -162,13 +165,39 @@ def train_model(model, inputs, targets, steps, batch_size, learning_rate, kind, 
     if count == 0:
         raise ValueError("cannot train a model without samples")
     batch = min(batch_size, count)
+    probabilities = None
+    if sample_weights is not None:
+        weights = torch.as_tensor(sample_weights, dtype=torch.float32, device=inputs.device).reshape(-1)
+        if weights.numel() != count or not torch.isfinite(weights).all() or torch.any(weights <= 0):
+            raise ValueError("importance weights must be finite, positive and match the training set")
+        probabilities = weights / weights.sum()
+    if gradient_pairs is not None and gradient_weight > 0:
+        if kind != "regressor" or gradient_pairs.ndim != 2 or gradient_pairs.shape[1] != 2:
+            raise ValueError("gradient pairs are supported only for scalar regression")
+        if gradient_pairs.numel() == 0:
+            gradient_pairs = None
+
     for _ in range(steps):
-        indices = torch.randint(count, (batch,), device=inputs.device, generator=generator)
+        if probabilities is None:
+            indices = torch.randint(count, (batch,), device=inputs.device, generator=generator)
+            importance = None
+        else:
+            indices = torch.multinomial(probabilities, batch, replacement=True, generator=generator)
+            # Correct the sampling distribution so the expected objective remains uniform.
+            importance = (1.0 / (count * probabilities[indices])).detach()
         prediction = model(inputs[indices]).float()
         if kind == "classifier":
-            loss = F.binary_cross_entropy_with_logits(prediction, targets[indices])
+            per_sample = F.binary_cross_entropy_with_logits(prediction, targets[indices], reduction="none").reshape(-1)
         else:
-            loss = F.mse_loss(prediction, targets[indices])
+            per_sample = F.mse_loss(prediction, targets[indices], reduction="none").reshape(-1)
+        loss = (per_sample * importance).mean() if importance is not None else per_sample.mean()
+        if gradient_pairs is not None and gradient_weight > 0:
+            pair_count = gradient_pairs.shape[0]
+            pair_ids = torch.randint(pair_count, (min(batch, pair_count),), device=inputs.device, generator=generator)
+            pairs = gradient_pairs[pair_ids]
+            predicted_delta = model(inputs[pairs[:, 1]]).float() - model(inputs[pairs[:, 0]]).float()
+            target_delta = targets[pairs[:, 1]] - targets[pairs[:, 0]]
+            loss = loss + gradient_weight * F.mse_loss(predicted_delta, target_delta)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
@@ -183,11 +212,61 @@ def infer(model, inputs, batch_size=65536):
     return torch.cat(outputs, dim=0) if outputs else torch.empty((0, 1), device="cuda")
 
 
-def encode_domain(key, leaves, args):
+def _restore_model_params(model, previous_params):
+    if previous_params is None or len(previous_params) != model.params.numel():
+        return False
+    source = torch.as_tensor(np.asarray(previous_params, dtype=np.float32), device=model.params.device, dtype=model.params.dtype)
+    with torch.no_grad():
+        model.params.copy_(source)
+    return True
+
+
+def _occupancy_importance(leaf, strength):
+    mask = leaf["mask"]
+    weights = []
+    for offset in range(512):
+        x, y, z = offset >> 6, (offset >> 3) & 7, offset & 7
+        active = bool(mask[offset >> 3] & (1 << (offset & 7)))
+        boundary = False
+        for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+            nx, ny, nz = x + dx, y + dy, z + dz
+            if 0 <= nx < 8 and 0 <= ny < 8 and 0 <= nz < 8:
+                neighbor = nx * 64 + ny * 8 + nz
+                neighbor_active = bool(mask[neighbor >> 3] & (1 << (neighbor & 7)))
+                if neighbor_active != active:
+                    boundary = True
+                    break
+        weights.append(1.0 + strength * float(boundary) + 0.25 * strength * float(active))
+    return weights
+
+
+def _gradient_pairs_and_importance(local_coords, values, strength):
+    index_by_coord = {tuple(coord): index for index, coord in enumerate(local_coords)}
+    pairs = []
+    magnitudes = np.zeros(len(local_coords), dtype=np.float32)
+    for index, coord in enumerate(local_coords):
+        for axis in range(3):
+            neighbor = list(coord)
+            neighbor[axis] += 1
+            other = index_by_coord.get(tuple(neighbor))
+            if other is not None:
+                pairs.append((index, other))
+                delta = abs(float(values[other]) - float(values[index]))
+                magnitudes[index] += delta
+                magnitudes[other] += delta
+    mean = float(magnitudes.mean()) if len(magnitudes) else 0.0
+    if mean > 1.0e-12:
+        magnitudes /= mean
+    return pairs, (1.0 + strength * magnitudes).tolist()
+
+
+def encode_domain(key, leaves, args, warm_start=None, metadata=None):
     domain_origin = [int(v * args.domain_size) for v in key]
     coords = []
     occupancy = []
+    occupancy_importance = []
     value_coords = []
+    value_local_coords = []
     values = []
     leaf_slices = []
 
@@ -206,7 +285,9 @@ def encode_domain(key, leaves, args):
             occupancy.append(active)
             if active:
                 value_coords.append(coords[-1])
+                value_local_coords.append((gx - domain_origin[0], gy - domain_origin[1], gz - domain_origin[2]))
                 values.append(value_map[offset])
+        occupancy_importance.extend(_occupancy_importance(leaf, args.importance_strength))
         leaf_slices.append((begin, len(coords)))
 
     x_occ = torch.as_tensor(np.asarray(coords, dtype=np.float32), device="cuda")
@@ -217,7 +298,13 @@ def encode_domain(key, leaves, args):
     ) & 0x7fffffff
     domain_seed = (args.seed + domain_hash) & 0x7fffffff
     classifier, classifier_config = make_model(domain_seed)
-    train_model(classifier, x_occ, y_occ, args.steps, args.batch_size, args.learning_rate, "classifier", domain_seed)
+    previous_domain = warm_start["domains"].get(tuple(key)) if warm_start else None
+    if warm_start:
+        validate_compatibility(warm_start, metadata, args.domain_size, classifier_config)
+    classifier_warm_started = _restore_model_params(classifier, previous_domain["classifier_params"] if previous_domain else None)
+    occupancy_weights = torch.as_tensor(occupancy_importance, dtype=torch.float32, device="cuda")
+    train_model(classifier, x_occ, y_occ, args.steps, args.batch_size, args.learning_rate,
+                "classifier", domain_seed, sample_weights=occupancy_weights)
     logits = infer(classifier, x_occ)
     predicted = (logits[:, 0] >= 0.0).to(torch.uint8).cpu().numpy()
     target = np.asarray(occupancy, dtype=np.uint8)
@@ -246,7 +333,21 @@ def encode_domain(key, leaves, args):
         y_val_np = ((np.asarray(values, dtype=np.float32) - center) / scale).reshape(-1, 1)
         y_val = torch.as_tensor(y_val_np, device="cuda")
         regressor, regressor_config = make_model(domain_seed + 100003)
-        train_model(regressor, x_val, y_val, args.steps, args.batch_size, args.learning_rate, "regressor", domain_seed + 100003)
+        previous_regressor = previous_domain.get("regressor") if previous_domain else None
+        regressor_warm_started = bool(
+            previous_regressor
+            and math.isclose(previous_regressor["center"], center, rel_tol=1.0e-6, abs_tol=1.0e-7)
+            and math.isclose(previous_regressor["scale"], scale, rel_tol=1.0e-6, abs_tol=1.0e-7)
+            and _restore_model_params(regressor, previous_regressor["params"])
+        )
+        gradient_pairs, value_importance = _gradient_pairs_and_importance(
+            value_local_coords, values, args.importance_strength
+        )
+        gradient_pairs_tensor = torch.as_tensor(gradient_pairs, dtype=torch.long, device="cuda").reshape(-1, 2)
+        value_weights_tensor = torch.as_tensor(value_importance, dtype=torch.float32, device="cuda")
+        train_model(regressor, x_val, y_val, args.steps, args.batch_size, args.learning_rate,
+                    "regressor", domain_seed + 100003, sample_weights=value_weights_tensor,
+                    gradient_pairs=gradient_pairs_tensor, gradient_weight=args.gradient_weight)
         pred_norm = infer(regressor, x_val)[:, 0].cpu().numpy()
         pred_values = pred_norm * scale + center
         errors = np.abs(pred_values - np.asarray(values, dtype=np.float32))
@@ -286,6 +387,8 @@ def encode_domain(key, leaves, args):
             "scale": scale,
         }
     else:
+        regressor_warm_started = False
+        gradient_pairs = []
         # Tiny domains are stored explicitly rather than paying for a model
         # whose parameter payload would exceed the source samples.
         for i, leaf in enumerate(leaves):
@@ -317,6 +420,9 @@ def encode_domain(key, leaves, args):
             "value_rmse_before_corrections": value_rmse,
             "boundary_exact_voxels": boundary_exact_voxels if regressor_payload is not None else sum(len(x) for x in value_corrections),
             "value_corrections": sum(len(x) for x in value_corrections),
+            "classifier_warm_started": classifier_warm_started,
+            "regressor_warm_started": regressor_warm_started if regressor_payload is not None else False,
+            "gradient_pairs": len(gradient_pairs) if regressor_payload is not None else 0,
         },
     }
 
@@ -447,12 +553,16 @@ def main():
     parser.add_argument("--min-value-samples", type=int, default=64)
     parser.add_argument("--max-domains", type=int, default=0, help="0 means all domains")
     parser.add_argument("--seed", type=int, default=1337)
+    parser.add_argument("--warm-start", type=Path, default=None, help="previous full .znvm checkpoint from the preceding frame")
+    parser.add_argument("--gradient-weight", type=float, default=0.1, help="finite-difference scalar-gradient loss weight; 0 disables it")
+    parser.add_argument("--importance-strength", type=float, default=4.0, help="boundary/high-gradient sampling strength; 0 is uniform")
     args = parser.parse_args()
 
     if args.domain_size <= 0 or args.domain_size % 8:
         parser.error("--domain-size must be a positive multiple of 8")
-    if args.steps <= 0 or args.batch_size <= 0 or args.value_tolerance < 0:
-        parser.error("steps/batch-size must be positive and value-tolerance non-negative")
+    if (args.steps <= 0 or args.batch_size <= 0 or args.value_tolerance < 0
+            or args.gradient_weight < 0 or args.importance_strength < 0):
+        parser.error("steps/batch-size must be positive; tolerances and loss/sampling weights non-negative")
     if not torch.cuda.is_available():
         parser.error("tiny-cuda-nn training requires a CUDA-enabled PyTorch installation and NVIDIA GPU")
 
@@ -460,6 +570,14 @@ def main():
     metadata, tiles, domains = load_znvds(args.dataset, args.domain_size)
     if not domains:
         parser.error("dataset contains no leaf blocks; nothing to train")
+    warm_start = None
+    if args.warm_start:
+        if args.warm_start.resolve() == args.output.resolve():
+            parser.error("--warm-start and output must be different files")
+        try:
+            warm_start = load_warm_start(args.warm_start)
+        except (OSError, WarmStartError) as exc:
+            parser.error(f"invalid temporal warm-start checkpoint: {exc}")
 
     ordered_keys = sorted(domains)
     if args.max_domains:
@@ -467,7 +585,7 @@ def main():
 
     encoded = []
     for index, key in enumerate(ordered_keys):
-        payload = encode_domain(key, domains[key], args)
+        payload = encode_domain(key, domains[key], args, warm_start=warm_start, metadata=metadata)
         encoded.append(payload)
         torch.cuda.empty_cache()
         print(json.dumps({
@@ -481,6 +599,18 @@ def main():
     model_config = dict(encoded[0]["classifier"]["config"])
     model_config["training_seed"] = int(args.seed)
     model_config["deterministic_domain_minibatches"] = True
+    model_config["training_options"] = {
+        "gradient_weight": float(args.gradient_weight),
+        "importance_strength": float(args.importance_strength),
+        "importance_sampling_with_uniform_objective_correction": True,
+    }
+    model_config["temporal_warm_start"] = {
+        "enabled": bool(warm_start),
+        "source_sha256": warm_start["source_hash"] if warm_start else None,
+        "domains_available": len(warm_start["domains"]) if warm_start else 0,
+        "classifier_domains_reused": sum(bool(x["metrics"]["classifier_warm_started"]) for x in encoded),
+        "regressor_domains_reused": sum(bool(x["metrics"]["regressor_warm_started"]) for x in encoded),
+    }
     source_hash = sha256_file(args.dataset)
     write_znvm(args.output, metadata, tiles, encoded, args, source_hash, partial, model_config)
     print(json.dumps({
@@ -489,6 +619,9 @@ def main():
         "partial_checkpoint": partial,
         "checkpoint_bytes": args.output.stat().st_size,
         "source_dataset_bytes": args.dataset.stat().st_size,
+        "temporal_warm_start": model_config["temporal_warm_start"],
+        "gradient_weight": args.gradient_weight,
+        "importance_strength": args.importance_strength,
         "status": "checkpoint_written",
     }, indent=2))
 
