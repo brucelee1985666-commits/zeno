@@ -199,7 +199,9 @@ def validate_compatibility(previous: dict, metadata: dict, domain_size: int, mod
         raise WarmStartError("warm-start rejected: grid class changed")
     if previous["voxel_size"] != metadata["voxel_size"]:
         raise WarmStartError("warm-start rejected: voxel size changed")
-    if previous["affine"] != metadata["index_to_world_affine_row_major"]:
-        raise WarmStartError("warm-start rejected: index-to-world transform changed")
+    # Neural inputs are normalized VDB index coordinates. A changing affine
+    # index-to-world transform is expected for animated objects and does not
+    # invalidate the learned index-space field; the current frame's transform
+    # remains authoritative in its newly written checkpoint.
     if previous["architecture"] != _architecture(model_config):
         raise WarmStartError("warm-start rejected: neural architecture/backend changed")
