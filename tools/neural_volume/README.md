@@ -255,3 +255,10 @@ the independent fixture), executes the real graph nodes, reopens the outputs,
 and plots the exported density slice and active-voxel cloud. The first grid
 must be a FloatGrid. Those plots are dataset diagnostics, not a final Zeno
 volumetric render.
+
+
+### Colab: generate test VDBs without a local computer
+
+The [Colab Zeno node graph notebook](https://colab.research.google.com/github/brucelee1985666-commits/zeno/blob/zeno-master-clean-copy/tools/neural_volume/colab_zeno_node_graph_visual_test.ipynb) now builds a small C++ OpenVDB writer inside the Colab VM and generates three reproducible FloatGrid files: smoke, cloud and fire. Each contains active leaf voxels and active internal tiles, then passes through the headless Zeno graph nodes (ReadVDB, ExportNeuralVolumeDataset, and ZNVDSFileToNanoVDB). The notebook audits each ZNVDS and packages all three source .vdb, intermediate .znvds, and output .nvdb files into one ZIP.
+
+These are genuine OpenVDB files containing synthetic test fields, not physically simulated production assets or captured footage. The graph/conversion path is CPU-only; it does not train tiny-cuda-nn or execute CUDA. A compatible Colab GPU session is a separate requirement for neural training/inference.
