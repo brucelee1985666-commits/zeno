@@ -12,9 +12,10 @@ import struct
 from pathlib import Path
 
 MAGIC = b"ZNVM0001"
-MAX_PARAMS = 100_000_000
+MAX_PARAMS = 10_000_000
 MAX_DOMAINS = 1_000_000
 MAX_LEAVES = 10_000_000
+MAX_TILES = 10_000_000
 
 
 class WarmStartError(ValueError):
@@ -95,12 +96,17 @@ def load_warm_start(path: str | Path) -> dict:
         model_config = json.loads(reader.string("model config"))
     except json.JSONDecodeError as exc:
         raise WarmStartError("invalid model config JSON") from exc
+    if not isinstance(model_config, dict):
+        raise WarmStartError("model config must be a JSON object")
 
     tile_count, domain_count, source_leaf_count, source_active_count = reader.unpack(
         "<QQQQ", "global counts"
     )
-    if domain_count > MAX_DOMAINS or source_leaf_count > MAX_LEAVES:
+    if (domain_count > MAX_DOMAINS or source_leaf_count > MAX_LEAVES
+            or tile_count > MAX_TILES or source_active_count > MAX_LEAVES * 512):
         raise WarmStartError("checkpoint count exceeds safety limit")
+    if domain_size <= 0 or domain_size % 8:
+        raise WarmStartError("invalid checkpoint domain size")
     for index in range(tile_count):
         for axis in range(3):
             reader.i32(f"tile[{index}] coordinate[{axis}]")
