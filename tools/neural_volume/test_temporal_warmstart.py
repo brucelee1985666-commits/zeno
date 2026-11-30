@@ -68,7 +68,7 @@ class TemporalWarmStartTests(unittest.TestCase):
             with self.assertRaises(WarmStartError):
                 load_warm_start(path)
 
-    def test_rejects_incompatible_transform(self):
+    def test_allows_animated_affine_transform(self):
         data, config, identity = make_checkpoint()
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "frame.znvm"
@@ -79,8 +79,23 @@ class TemporalWarmStartTests(unittest.TestCase):
             "voxel_size": [1.0, 1.0, 1.0],
             "index_to_world_affine_row_major": [2.0 if i == 0 else v for i, v in enumerate(identity)],
         }
-        with self.assertRaisesRegex(WarmStartError, "transform changed"):
-            validate_compatibility(model, metadata, 128, config)
+        # The neural field is evaluated in index space; the current frame keeps
+        # its own affine transform in the new checkpoint.
+        validate_compatibility(model, metadata, 128, config)
+
+    def test_rejects_changed_domain_size(self):
+        data, config, identity = make_checkpoint()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "frame.znvm"
+            path.write_bytes(data)
+            model = load_warm_start(path)
+        metadata = {
+            "grid_class": 2,
+            "voxel_size": [1.0, 1.0, 1.0],
+            "index_to_world_affine_row_major": list(identity),
+        }
+        with self.assertRaisesRegex(WarmStartError, "domain size changed"):
+            validate_compatibility(model, metadata, 64, config)
 
     def test_rejects_trailing_bytes(self):
         data, _, _ = make_checkpoint(trailing=b"x")
