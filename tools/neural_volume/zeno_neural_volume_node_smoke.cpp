@@ -35,8 +35,13 @@ static void executeGraph(const std::shared_ptr<zeno::Graph>& graph,
 }
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::cerr << "usage: zeno-neural-volume-node-smoke input.vdb output.znvds output.nvdb\n";
+    if (argc != 4 && argc != 5) {
+        std::cerr << "usage: zeno-neural-volume-node-smoke input.vdb output.znvds output.nvdb [--allow-no-tiles]\\n";
+        return 2;
+    }
+    const bool allowNoTiles = argc == 5 && std::string(argv[4]) == "--allow-no-tiles";
+    if (argc == 5 && !allowNoTiles) {
+        std::cerr << "unknown option: " << argv[4] << '\\n';
         return 2;
     }
 
@@ -100,7 +105,8 @@ int main(int argc, char** argv) {
         require(nano != nullptr, "node output did not reopen as NanoVDB FloatGrid");
         require(std::string(nano->gridName()) == source->getName(),
                 "grid name changed through the actual Zeno nodes");
-        require(nano->gridClass() == nanovdb::GridClass::FogVolume,
+        require(static_cast<uint32_t>(nano->gridClass()) ==
+                    static_cast<uint32_t>(source->getGridClass()),
                 "grid class changed through the actual Zeno nodes");
 
         uint64_t activeVoxels = 0;
@@ -115,8 +121,12 @@ int main(int argc, char** argv) {
             if (it.getLevel() == 0) ++activeVoxels;
             else ++activeTiles;
         }
-        require(activeVoxels > 0, "input fixture did not contain active leaf voxels");
-        require(activeTiles > 0, "input fixture did not contain active internal tiles");
+        require(activeVoxels > 0 || activeTiles > 0,
+                "input VDB contains no active voxels or tiles");
+        if (!allowNoTiles) {
+            require(activeVoxels > 0, "input fixture did not contain active leaf voxels");
+            require(activeTiles > 0, "input fixture did not contain active internal tiles");
+        }
 
         const auto probe = openvdb::Coord(0, 0, 0);
         const auto sourceWorld = source->transform().indexToWorld(openvdb::Vec3d(probe.x(), probe.y(), probe.z()));
