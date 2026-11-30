@@ -250,6 +250,8 @@ not a user-supplied production scene.
 The build is exercised by the `zeno-node-runtime` GitHub Actions job. For
 remote graphical inspection on a phone or browser, open
 [the Colab Zeno node graph + visualization notebook](https://colab.research.google.com/github/brucelee1985666-commits/zeno/blob/zeno-master-clean-copy/tools/neural_volume/colab_zeno_node_graph_visual_test.ipynb).
-It builds and runs the same graph-node test, then plots the exported density
-slice and active-voxel cloud. Those plots are dataset diagnostics, not a
-final Zeno volumetric render.
+It builds the headless runtime and lets you upload your own `.vdb` (or use
+the independent fixture), executes the real graph nodes, reopens the outputs,
+and plots the exported density slice and active-voxel cloud. The first grid
+must be a FloatGrid. Those plots are dataset diagnostics, not a final Zeno
+volumetric render.
