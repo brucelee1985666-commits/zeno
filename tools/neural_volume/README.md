@@ -39,8 +39,10 @@ This folder contains the first offline neural-compression experiment for Zeno.
      --warm-start frame_0001.znvm
    ```
 
-   Warm-start is rejected if domain size, grid class, voxel size, affine
-   transform, backend revision, precision or network architecture changes.
+   Warm-start is rejected if domain size, grid class, voxel size, backend revision,
+   precision or network architecture changes. The affine index-to-world transform
+   may animate because the neural field is evaluated in index space; each output
+   checkpoint retains the current frame's transform.
    Matching domain classifiers reuse previous weights. A domain regressor is
    reused only when its value normalization center and scale also match;
    otherwise it is initialized and trained independently. New domains always
